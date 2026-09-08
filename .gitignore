@@ -1,0 +1,8 @@
+/target
+/data
+**/*.rs.bk
+.idea
+.vscode
+.env
+.env.*
+!/.env.example
