@@ -4,7 +4,7 @@ Lightweight **S3-compatible** object store backed by a local directory. Not tied
 
 Protocol (SigV4 / XML / presigned URLs) is handled by [s3s](https://github.com/s3s-project/s3s). This crate implements a filesystem backend.
 
-**First cut:** `GetObject` `PutObject` `HeadObject` `ListObjects`/`ListObjectsV2` `CreateBucket` `HeadBucket` `ListBuckets` `DeleteObject`. Presign is the standard AWS SigV4 query style — use any S3 SDK.
+**First cut:** `GetObject` `PutObject` `HeadObject` `ListObjects`/`ListObjectsV2` `CreateBucket` `HeadBucket` `GetBucketLocation` `ListBuckets` `DeleteObject`. Presign is the standard AWS SigV4 query style — use any S3 SDK.
 
 ## Run
 

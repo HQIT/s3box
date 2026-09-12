@@ -1,0 +1,6 @@
+# s3box binary; keep git/target out of build context
+target
+.git
+.gitignore
+LICENSE
+README.md

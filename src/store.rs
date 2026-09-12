@@ -119,6 +119,19 @@ impl S3 for FileStore {
         Ok(S3Response::new(HeadBucketOutput::default()))
     }
 
+    async fn get_bucket_location(
+        &self,
+        req: S3Request<GetBucketLocationInput>,
+    ) -> S3Result<S3Response<GetBucketLocationOutput>> {
+        let dir = self.bucket_dir(&req.input.bucket)?;
+        if !dir.is_dir() {
+            return Err(s3_error!(NoSuchBucket, "bucket does not exist"));
+        }
+        Ok(S3Response::new(GetBucketLocationOutput {
+            location_constraint: None,
+        }))
+    }
+
     async fn put_object(&self, req: S3Request<PutObjectInput>) -> S3Result<S3Response<PutObjectOutput>> {
         let input = req.input;
         let path = self.object_path(&input.bucket, &input.key)?;
