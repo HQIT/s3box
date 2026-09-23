@@ -1,6 +1,4 @@
-# s3box binary; keep git/target out of build context
 target
+data
 .git
-.gitignore
-LICENSE
-README.md
+deploy/*.tar

@@ -1,0 +1,13 @@
+services:
+  s3box:
+    image: s3box:local
+    container_name: s3box
+    restart: unless-stopped
+    ports:
+      - "9010:9000"
+      - "9011:9011"
+    environment:
+      S3BOX_ACCESS_KEY: ${S3BOX_ACCESS_KEY:?}
+      S3BOX_SECRET_KEY: ${S3BOX_SECRET_KEY:?}
+    volumes:
+      - ./data:/data
