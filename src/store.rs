@@ -144,12 +144,19 @@ impl S3 for FileStore {
             Some(blob) => collect_body(blob).await?,
             None => Bytes::new(),
         };
-        let mut file = fs::File::create(&path)
-            .await
-            .map_err(|_| s3_error!(InternalError, "cannot write object"))?;
-        file.write_all(&body)
-            .await
-            .map_err(|_| s3_error!(InternalError, "cannot write object"))?;
+        let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("object");
+        let tmp = path.with_file_name(format!(".{file_name}.tmp"));
+        let write_tmp = async {
+            let mut file = fs::File::create(&tmp).await?;
+            file.write_all(&body).await?;
+            file.sync_all().await?;
+            fs::rename(&tmp, &path).await?;
+            Ok::<(), std::io::Error>(())
+        };
+        if let Err(_err) = write_tmp.await {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(s3_error!(InternalError, "cannot write object"));
+        }
         Ok(S3Response::new(PutObjectOutput {
             e_tag: Some(etag_of(&body)),
             ..Default::default()
