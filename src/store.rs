@@ -59,14 +59,6 @@ fn ts(time: SystemTime) -> Timestamp {
     Timestamp::from(time)
 }
 
-async fn collect_body(body: StreamingBlob) -> S3Result<Bytes> {
-    let chunks: Vec<Bytes> = body
-        .try_collect()
-        .await
-        .map_err(|_| s3_error!(InternalError, "failed to read body"))?;
-    Ok(Bytes::from(chunks.concat()))
-}
-
 #[async_trait]
 impl S3 for FileStore {
     async fn list_buckets(&self, _req: S3Request<ListBucketsInput>) -> S3Result<S3Response<ListBucketsOutput>> {
@@ -134,31 +126,44 @@ impl S3 for FileStore {
 
     async fn put_object(&self, req: S3Request<PutObjectInput>) -> S3Result<S3Response<PutObjectOutput>> {
         let input = req.input;
+        if !self.bucket_dir(&input.bucket)?.is_dir() {
+            return Err(s3_error!(NoSuchBucket, "bucket does not exist"));
+        }
         let path = self.object_path(&input.bucket, &input.key)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .await
                 .map_err(|_| s3_error!(InternalError, "cannot create prefix"))?;
         }
-        let body = match input.body {
-            Some(blob) => collect_body(blob).await?,
-            None => Bytes::new(),
-        };
-        let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("object");
-        let tmp = path.with_file_name(format!(".{file_name}.tmp"));
-        let write_tmp = async {
-            let mut file = fs::File::create(&tmp).await?;
-            file.write_all(&body).await?;
-            file.sync_all().await?;
-            fs::rename(&tmp, &path).await?;
-            Ok::<(), std::io::Error>(())
-        };
-        if let Err(_err) = write_tmp.await {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(s3_error!(InternalError, "cannot write object"));
+        // Keep staging outside buckets so incomplete uploads never appear in listings.
+        // TempPath removes the staging file on error or future cancellation.
+        let temporary = tempfile::NamedTempFile::new_in(&self.root)
+            .map_err(|_| s3_error!(InternalError, "cannot create upload file"))?;
+        let (file, temporary_path) = temporary.into_parts();
+        let mut file = fs::File::from_std(file);
+        let mut hash = Md5::new();
+        let mut length: i64 = 0;
+        if let Some(mut body) = input.body {
+            while let Some(chunk) = body.try_next().await
+                .map_err(|_| s3_error!(IncompleteBody, "failed to read complete body"))?
+            {
+                length = length.checked_add(chunk.len() as i64)
+                    .ok_or_else(|| s3_error!(EntityTooLarge, "object too large"))?;
+                file.write_all(&chunk).await
+                    .map_err(|_| s3_error!(InternalError, "cannot write object"))?;
+                hash.update(&chunk);
+            }
         }
+        if input.content_length.is_some_and(|expected| expected != length) {
+            return Err(s3_error!(IncompleteBody, "content length mismatch"));
+        }
+        file.sync_all().await
+            .map_err(|_| s3_error!(InternalError, "cannot sync object"))?;
+        drop(file);
+        fs::rename(&temporary_path, &path).await
+            .map_err(|_| s3_error!(InternalError, "cannot publish object"))?;
         Ok(S3Response::new(PutObjectOutput {
-            e_tag: Some(etag_of(&body)),
+            e_tag: Some(ETag::Strong(format!("{:x}", hash.finalize()))),
             ..Default::default()
         }))
     }
@@ -289,4 +294,109 @@ async fn collect_keys(dir: &Path, rel: &Path, out: &mut Vec<String>) -> std::io:
         }
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use futures::{stream, StreamExt};
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    fn s3_request<T>(input: T) -> S3Request<T> {
+        S3Request { input, method: Default::default(), uri: Default::default(),
+            headers: Default::default(), extensions: Default::default(),
+            credentials: None, region: None, service: None, trailing_headers: None }
+    }
+    async fn setup() -> (tempfile::TempDir, FileStore) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("bucket")).await.unwrap();
+        let store = FileStore::new(dir.path());
+        (dir, store)
+    }
+    fn request(body: StreamingBlob) -> S3Request<PutObjectInput> {
+        s3_request(PutObjectInput { bucket: "bucket".into(), key: "document".into(), body: Some(body), ..Default::default() })
+    }
+    fn chunks(data: Vec<Bytes>) -> StreamingBlob {
+        StreamingBlob::wrap(stream::iter(data.into_iter().map(Ok::<_, std::io::Error>)))
+    }
+    async fn no_staging(dir: &Path) {
+        let mut entries = fs::read_dir(dir).await.unwrap();
+        let mut count = 0;
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            assert!(entry.file_type().await.unwrap().is_dir()); count += 1;
+        }
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn chunked_and_empty_upload_have_correct_content_and_etag() {
+        let (dir, store) = setup().await;
+        let bytes = "中文资料".as_bytes();
+        let result = store.put_object(request(chunks(bytes.chunks(2).map(Bytes::copy_from_slice).collect()))).await.unwrap();
+        assert_eq!(format!("{:?}", result.output.e_tag.unwrap()), format!("{:?}", etag_of(bytes)));
+        assert_eq!(fs::read(dir.path().join("bucket/document")).await.unwrap(), bytes);
+        store.put_object(request(chunks(vec![]))).await.unwrap();
+        assert_eq!(fs::metadata(dir.path().join("bucket/document")).await.unwrap().len(), 0);
+        no_staging(dir.path()).await;
+    }
+
+    #[tokio::test]
+    async fn failed_body_and_length_mismatch_preserve_existing_object() {
+        let (dir, store) = setup().await;
+        fs::write(dir.path().join("bucket/document"), b"original").await.unwrap();
+        let body = StreamingBlob::wrap(stream::iter(vec![Ok(Bytes::from_static(b"partial")), Err(std::io::Error::other("connection lost"))]));
+        assert!(store.put_object(request(body)).await.is_err());
+        let mut req = request(chunks(vec![Bytes::from_static(b"short")]));
+        req.input.content_length = Some(100);
+        assert!(store.put_object(req).await.is_err());
+        assert_eq!(fs::read(dir.path().join("bucket/document")).await.unwrap(), b"original");
+        no_staging(dir.path()).await;
+    }
+
+    #[tokio::test]
+    async fn simultaneous_same_key_uploads_publish_complete_objects() {
+        let (dir, store) = setup().await;
+        let barrier = Arc::new(Barrier::new(2));
+        let mut tasks = Vec::new();
+        for value in [b'a', b'b'] {
+            let store = store.clone(); let barrier = barrier.clone();
+            tasks.push(tokio::spawn(async move {
+                let first = stream::once(async move {
+                    barrier.wait().await;
+                    Ok::<_, std::io::Error>(Bytes::from(vec![value; 65536]))
+                });
+                let rest = stream::iter((0..4).map(move |_| Ok::<_, std::io::Error>(Bytes::from(vec![value; 65536]))));
+                store.put_object(request(StreamingBlob::wrap(first.chain(rest)))).await.unwrap();
+            }));
+        }
+        for task in tasks { task.await.unwrap(); }
+        let data = fs::read(dir.path().join("bucket/document")).await.unwrap();
+        assert_eq!(data.len(), 5 * 65536);
+        assert!(data.iter().all(|v| *v == data[0]));
+        no_staging(dir.path()).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_upload_is_invisible_and_cleaned_up() {
+        let (dir, store) = setup().await;
+        let body = StreamingBlob::wrap(stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from_static(b"partial"))]).chain(stream::pending()));
+        let mut future = Box::pin(store.put_object(request(body)));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut future).await.is_err());
+        assert!(store.list_prefix("bucket", None, None).await.unwrap().contents.is_empty());
+        let buckets = store.list_buckets(s3_request(ListBucketsInput::default())).await.unwrap();
+        assert_eq!(buckets.output.buckets.unwrap().len(), 1);
+        drop(future);
+        no_staging(dir.path()).await;
+    }
+
+    #[tokio::test]
+    async fn upload_does_not_create_missing_bucket() {
+        let (dir, store) = setup().await;
+        let mut req = request(chunks(vec![])); req.input.bucket = "missing".into();
+        assert!(store.put_object(req).await.is_err());
+        assert!(!dir.path().join("missing").exists());
+        no_staging(dir.path()).await;
+    }
 }
